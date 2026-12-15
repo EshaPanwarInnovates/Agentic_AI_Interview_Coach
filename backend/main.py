@@ -11,7 +11,10 @@ from backend.rag import RAG
 from backend.graph import invoke
 from backend.memory import save_turn, get_history
 from backend import config
-from backend.llm import QuotaExceededError
+from backend.llm import QuotaExceededError, ModelBusyError
+from fastapi.responses import JSONResponse
+from backend.final_feedback import generate_final_feedback
+from backend.agents import evaluator_coach_agent, hr_tool, technical_tool
 
 
 # ============================================================
@@ -21,6 +24,24 @@ from backend.llm import QuotaExceededError
 app = FastAPI(
     title="Agentic AI Interview Coach - Adaptive LangGraph"
 )
+
+
+# If Gemini is still busy after all retries (and the backup model),
+# show a clear message in the UI instead of "500 Internal Server Error".
+@app.exception_handler(ModelBusyError)
+def model_busy_handler(request, exc):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(exc)}
+    )
+
+
+@app.exception_handler(QuotaExceededError)
+def quota_handler(request, exc):
+    return JSONResponse(
+        status_code=429,
+        content={"detail": str(exc)}
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -135,45 +156,6 @@ def _save_upload(upload: UploadFile):
 
 
 # ============================================================
-# TOOL RESULT EXTRACTION
-# ============================================================
-
-def _tool_result(
-    result,
-    tool_name
-):
-
-    for message in reversed(
-        result.get(
-            "messages",
-            []
-        )
-    ):
-
-        if (
-            getattr(
-                message,
-                "type",
-                ""
-            ) == "tool"
-            and
-            getattr(
-                message,
-                "name",
-                ""
-            ) == tool_name
-        ):
-
-            return getattr(
-                message,
-                "content",
-                ""
-            )
-
-    return ""
-
-
-# ============================================================
 # QUOTA ERROR
 # ============================================================
 
@@ -257,17 +239,18 @@ async def prepare(
 
     try:
 
+        session_id = str(
+            uuid.uuid4()
+        )
+
         # ----------------------------------------------------
-        # Index resume + JD
+        # Index resume + JD (separate index for this session)
         # ----------------------------------------------------
 
         RAG.index_documents(
+            session_id,
             resume_path,
             jd_path
-        )
-
-        session_id = str(
-            uuid.uuid4()
         )
 
         SESSIONS[
@@ -276,42 +259,14 @@ async def prepare(
 
         # ----------------------------------------------------
         # Preparation task
+        # (the step-by-step rules are in ORCHESTRATOR_SYSTEM
+        #  in graph.py, so they are not repeated here)
         # ----------------------------------------------------
 
         task = f"""
 PREPARATION MODE for session {session_id}.
 
-Create a complete personalized interview preparation roadmap.
-
-STEP 1:
-Use search_resume to retrieve the most important candidate
-evidence.
-
-STEP 2:
-Use search_job_description to retrieve the most important
-job requirements.
-
-STEP 3:
-After both results are available, call preparation_agent
-ONCE using those two results.
-
-Do NOT call HR, Technical, Project or System Design agents
-separately during preparation.
-
-The preparation_agent must create:
-
-- 4 HR questions
-- 6 Technical questions
-- 5 Project questions
-- 5 Job-Specific/System Design questions
-
-For every question provide:
-
-- Question
-- Suggested Answer
-- Key Points
-
-Return ONLY the final preparation roadmap.
+Create the complete personalized interview preparation roadmap.
 """
 
         result = invoke(
@@ -376,19 +331,11 @@ def start_interview(
             detail="Unknown session. Prepare a new interview first."
         )
 
+    # The rules for the opening question are in ORCHESTRATOR_SYSTEM (graph.py).
     task = f"""
 START INTERVIEW for session {session_id}.
 
-Use get_interview_history if useful.
-
-Choose ONE appropriate specialized question agent.
-
-For the opening question, prefer hr_agent unless the context
-suggests another category.
-
-Call exactly ONE specialized question agent.
-
-Return ONLY the generated question text.
+Generate the opening interview question.
 """
 
     try:
@@ -397,7 +344,7 @@ Return ONLY the generated question text.
             session_id,
             "interview",
             task,
-            max_tool_rounds=3
+            max_tool_rounds=4
         )
 
     except QuotaExceededError as e:
@@ -407,6 +354,24 @@ Return ONLY the generated question text.
     question = normalize_text(
         result.get("text")
     )
+
+    # Backup: if the orchestrator did not end with a question,
+    # print what it did (for debugging) and ask hr_tool directly.
+    if not question:
+
+        print("[WARN] No opening question from the orchestrator. Trace:")
+        print(json.dumps(result.get("trace", []), ensure_ascii=False, indent=1)[:3000])
+
+        question = normalize_text(
+            hr_tool.invoke(
+                {
+                    "question": "Ask a warm opening interview question about the "
+                                "candidate's background and motivation for this role.",
+                    "context": "",
+                    "session_id": session_id
+                }
+            )
+        )
 
     if not question:
 
@@ -521,10 +486,56 @@ def interview_turn(
     )
 
     # --------------------------------------------------------
-    # Adaptive Orchestrator task
+    # STEP 1: Evaluate the answer
+    # Called directly by the code, so EVERY answer is always
+    # scored (before, the orchestrator could skip it).
     # --------------------------------------------------------
 
-    task = f"""
+    try:
+
+        evaluation = evaluator_coach_agent.invoke(
+            {
+                "question": current,
+                "answer": req.answer,
+                "session_id": session_id
+            }
+        )
+
+    except QuotaExceededError as e:
+
+        _friendly_quota(e)
+
+    try:
+
+        evaluation_data = json.loads(
+            evaluation
+        )
+
+    except (
+        json.JSONDecodeError,
+        TypeError
+    ):
+
+        evaluation_data = {}
+
+    interview_over = (
+        evaluation_data.get("action") == "finish"
+        or
+        turn_no >= max_questions
+    )
+
+    # --------------------------------------------------------
+    # STEP 2: Orchestrator picks the next question tool
+    # (skipped when the interview is over). The rules are in
+    # ORCHESTRATOR_SYSTEM in graph.py; the task only has data.
+    # --------------------------------------------------------
+
+    nextq = ""
+    result = {"trace": []}
+
+    if not interview_over:
+
+        task = f"""
 INTERVIEW TURN {turn_no}/{max_questions}
 for session {session_id}.
 
@@ -533,6 +544,9 @@ CURRENT QUESTION:
 
 CANDIDATE ANSWER:
 {req.answer}
+
+EVALUATOR RESULT (already done - do not evaluate again):
+{evaluation}
 
 CURRENT ADAPTIVE STATE:
 
@@ -553,177 +567,43 @@ Known strengths:
 
 Known weaknesses:
 {json.dumps(weaknesses, ensure_ascii=False)}
-
-
-============================================================
-STEP 1 — EVALUATE
-============================================================
-
-Call evaluator_coach_agent EXACTLY ONCE.
-
-It must return valid JSON containing:
-
-- score
-- relevance
-- technical_depth
-- completeness
-- clarity
-- strengths
-- weaknesses
-- topic
-- difficulty
-- action
-- next_focus
-- reason
-
-
-============================================================
-STEP 2 — ADAPT
-============================================================
-
-Read the evaluator result.
-
-If action is:
-
-"finish"
-
-return exactly:
-
-INTERVIEW_COMPLETE
-
-
-If action is:
-
-"easier"
-
-generate a simpler question on the relevant topic.
-
-
-If action is:
-
-"same"
-
-generate a question at approximately the same level.
-
-
-If action is:
-
-"harder"
-
-generate a more challenging question.
-
-
-If action is:
-
-"follow_up"
-
-generate a targeted follow-up that tests the weakness.
-
-
-If action is:
-
-"new_topic"
-
-move to an appropriate topic that has not been sufficiently
-covered.
-
-
-============================================================
-STEP 3 — SELECT AGENT
-============================================================
-
-Dynamically choose ONE:
-
-- hr_agent
-- technical_agent
-- project_agent
-- system_design_agent
-
-Use:
-
-- topic
-- difficulty
-- weaknesses
-- next_focus
-- reason
-- topics already covered
-- interview history
-
-Do NOT use a fixed sequence.
-
-
-============================================================
-STEP 4 — GENERATE
-============================================================
-
-Call exactly ONE specialized question agent.
-
-Return ONLY the next question.
-
-Do NOT return:
-
-- evaluator JSON
-- suggested answer
-- key points
-- agent name
-- internal reasoning
-- tool information
-
-If the interview should end:
-
-INTERVIEW_COMPLETE
 """
 
-    # --------------------------------------------------------
-    # Run LangGraph
-    # --------------------------------------------------------
+        try:
 
-    try:
+            result = invoke(
+                session_id,
+                "interview",
+                task,
+                max_tool_rounds=4
+            )
 
-        result = invoke(
-            session_id,
-            "interview",
-            task,
-            max_tool_rounds=4
+        except QuotaExceededError as e:
+
+            _friendly_quota(e)
+
+        nextq = normalize_text(
+            result.get("text")
         )
 
-    except QuotaExceededError as e:
+        # Backup: if the orchestrator did not end with a question,
+        # print what it did (for debugging) and ask technical_tool directly.
+        if not nextq:
 
-        _friendly_quota(e)
+            print("[WARN] No next question from the orchestrator. Trace:")
+            print(json.dumps(result.get("trace", []), ensure_ascii=False, indent=1)[:3000])
 
-    # --------------------------------------------------------
-    # Extract evaluator result
-    # --------------------------------------------------------
-
-    evaluation = _tool_result(
-        result,
-        "evaluator_coach_agent"
-    )
-
-    # --------------------------------------------------------
-    # Extract next question
-    # --------------------------------------------------------
-
-    nextq = normalize_text(
-        result.get("text")
-    )
-
-    # --------------------------------------------------------
-    # Parse evaluator JSON
-    # --------------------------------------------------------
-
-    try:
-
-        evaluation_data = json.loads(
-            evaluation
-        )
-
-    except (
-        json.JSONDecodeError,
-        TypeError
-    ):
-
-        evaluation_data = {}
+            nextq = normalize_text(
+                technical_tool.invoke(
+                    {
+                        "question": "Ask the next adaptive interview question based on "
+                                    "this evaluation of the previous answer.",
+                        "context": f"Previous question: {current}\n"
+                                   f"Evaluation: {evaluation}",
+                        "session_id": session_id
+                    }
+                )
+            )
 
     # --------------------------------------------------------
     # Topic
@@ -885,10 +765,10 @@ INTERVIEW_COMPLETE
     # --------------------------------------------------------
 
     if (
+        interview_over
+        or
         nextq.upper()
         == "INTERVIEW_COMPLETE"
-        or
-        turn_no >= max_questions
     ):
 
         session[
@@ -955,6 +835,52 @@ def history(
 
 
 # ============================================================
+# FINAL FEEDBACK REPORT
+# ============================================================
+
+@app.get(
+    "/interview/{session_id}/report"
+)
+def report(
+    session_id: str
+):
+
+    # A little resume + JD context so the coach can relate the
+    # feedback to the job (plain search, no extra LLM call).
+    resume_chunks = RAG.search(
+        session_id,
+        "resume",
+        "skills experience projects"
+    )
+
+    jd_chunks = RAG.search(
+        session_id,
+        "jd",
+        "required skills responsibilities"
+    )
+
+    resume_context = "\n".join(
+        chunk["text"] for chunk in resume_chunks
+    )
+
+    jd_context = "\n".join(
+        chunk["text"] for chunk in jd_chunks
+    )
+
+    try:
+
+        return generate_final_feedback(
+            session_id,
+            resume_context,
+            jd_context
+        )
+
+    except QuotaExceededError as e:
+
+        _friendly_quota(e)
+
+
+# ============================================================
 # RESET
 # ============================================================
 
@@ -968,6 +894,10 @@ def reset(
     SESSIONS.pop(
         session_id,
         None
+    )
+
+    RAG.remove(
+        session_id
     )
 
     return {

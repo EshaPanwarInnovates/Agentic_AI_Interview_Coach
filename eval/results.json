@@ -1,0 +1,67 @@
+{
+ "retrieval": {
+  "dense": {
+   "hit@1": 75.0,
+   "hit@3": 92.9,
+   "mrr": 0.833
+  },
+  "sparse": {
+   "hit@1": 50.0,
+   "hit@3": 75.0,
+   "mrr": 0.613
+  },
+  "hybrid": {
+   "hit@1": 75.0,
+   "hit@3": 100.0,
+   "mrr": 0.863
+  },
+  "queries": 28,
+  "chunks": {
+   "resume": 10,
+   "jd": 6
+  }
+ },
+ "interview": {
+  "answers_evaluated": 2,
+  "mean_score_strong": 9.0,
+  "mean_score_weak": 1.0,
+  "score_separation": 8.0,
+  "adaptation_accuracy_pct": 100.0,
+  "grounded_question_pct": 100.0,
+  "duplicate_question_pct": 0.0,
+  "evaluator_json_ok_pct": 100.0,
+  "latency_s_p50": 4.19,
+  "latency_s_p95": 4.79,
+  "avg_llm_calls_per_answer": 3.0,
+  "avg_tokens_per_answer": 4077.0,
+  "avg_preparation_s": 48.32,
+  "rows": [
+   {
+    "session": 0,
+    "persona": "strong",
+    "question": "Hi Priya, to get us started, could you share what motivated you to transition from your background in building REST APIs and testing at CodeNest Solutions into focusing on data engineering and building data pipelines?",
+    "score": 9,
+    "action": "new_topic",
+    "evaluator_json_ok": true,
+    "grounded": true,
+    "next_is_duplicate": false,
+    "latency_s": 4.19,
+    "llm_calls": 3,
+    "tokens": 3910
+   },
+   {
+    "session": 0,
+    "persona": "weak",
+    "question": "Can you walk me through how you handled partition management and consumer offset tracking in your Kafka and Spark Structured Streaming pipeline at FinStream Analytics to ensure exactly-once or at-least-once processing semantics while maintaining that under 5 seconds end-to-end latency?",
+    "score": 1,
+    "action": "easier",
+    "evaluator_json_ok": true,
+    "grounded": true,
+    "next_is_duplicate": false,
+    "latency_s": 4.79,
+    "llm_calls": 3,
+    "tokens": 4244
+   }
+  ]
+ }
+}

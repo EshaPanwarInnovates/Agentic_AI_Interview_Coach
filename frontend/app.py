@@ -5,15 +5,18 @@ API = "http://127.0.0.1:8000"
 
 st.set_page_config(page_title="Agentic AI Interview Coach", page_icon="🤖", layout="wide")
 st.title("🤖 Agentic AI Interview Coach")
-st.caption("LangGraph + Gemini + LLM-driven agents + RAG + adaptive interview")
+st.caption("LangGraph + Gemini + orchestrator agent + question tools + hybrid RAG + adaptive interview")
 
-for key, default in {
+DEFAULTS = {
     "session_id": None,
     "roadmap": None,
     "question": None,
     "messages": [],
     "trace": [],
-}.items():
+    "done": False,     # True when the interview has ended
+    "report": None,    # final feedback report
+}
+for key, default in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -24,6 +27,23 @@ def show_error(resp):
     except Exception:
         detail = resp.text
     st.error(detail)
+
+
+def show_final_report(report):
+    st.subheader("📊 Your Interview Feedback")
+    st.metric("Overall score", f"{report.get('overall_score', 0)}/10")
+
+    st.markdown("**💪 Strongest areas**")
+    for item in report.get("strongest_areas", []):
+        st.markdown(f"- {item}")
+
+    st.markdown("**🎯 Recurring weaknesses**")
+    for item in report.get("recurring_weaknesses", []):
+        st.markdown(f"- {item}")
+
+    st.markdown("**🗺️ Improvement plan**")
+    for step in report.get("personalized_improvement_plan", []):
+        st.markdown(f"- **{step.get('priority', '')}** · {step.get('area', '')}: {step.get('action', '')}")
 
 
 if not st.session_state.session_id:
@@ -61,7 +81,23 @@ else:
         for item in st.session_state.trace:
             st.write(item)
 
-    if not st.session_state.question:
+    if st.session_state.done:
+        # Interview over: show the final feedback report
+        st.success("🎉 Interview complete!")
+        if st.session_state.report is None:
+            with st.spinner("Preparing your final feedback..."):
+                try:
+                    r = requests.get(API + f"/interview/{st.session_state.session_id}/report", timeout=300)
+                    if r.ok:
+                        st.session_state.report = r.json()
+                    else:
+                        show_error(r)
+                except requests.RequestException as e:
+                    st.error(f"Backend connection error: {e}")
+        if st.session_state.report:
+            show_final_report(st.session_state.report)
+
+    elif not st.session_state.question:
         if st.button("🎤 Start Mock Interview", type="primary"):
             with st.spinner("Orchestrator is selecting the first question..."):
                 try:
@@ -91,6 +127,7 @@ else:
 
         answer = st.chat_input("Type your answer...")
         if answer:
+            st.session_state.messages.append(("assistant", st.session_state.question))
             st.session_state.messages.append(("user", answer))
             with st.spinner("Evaluator + Coach Agent are deciding what happens next..."):
                 try:
@@ -105,17 +142,18 @@ else:
                         data = r.json()
                         st.session_state.trace = data.get("trace", [])
                         if data["status"] == "complete":
-                            st.session_state.messages.append(("assistant", "Interview complete."))
                             st.session_state.question = None
-                            st.success("🎉 Interview complete!")
-                            if data.get("evaluation"):
-                                with st.expander("Final evaluation"):
-                                    st.code(data["evaluation"])
+                            st.session_state.done = True
                         else:
                             st.session_state.question = data["question"]
                         st.rerun()
                 except requests.RequestException as e:
                     st.error(f"Backend connection error: {e}")
+
+        if st.session_state.messages and st.button("⏹ End interview & get feedback"):
+            st.session_state.question = None
+            st.session_state.done = True
+            st.rerun()
 
     if st.button("🔄 Start Over"):
         try:
@@ -127,4 +165,6 @@ else:
         st.session_state.question = None
         st.session_state.messages = []
         st.session_state.trace = []
+        st.session_state.done = False
+        st.session_state.report = None
         st.rerun()

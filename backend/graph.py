@@ -5,8 +5,9 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
 from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from backend.llm import get_llm
+from backend.llm import invoke_llm
 from backend.agents import ORCHESTRATOR_TOOLS
 
 
@@ -39,7 +40,7 @@ You are the Orchestrator Agent for an Agentic AI Interview Coach.
 You are the decision-making brain of the system.
 
 You DO NOT directly implement the interview logic.
-Instead, you decide which available tool/agent should be used.
+Instead, you decide which available tool should be used.
 
 The application uses LangGraph to execute your tool decisions.
 
@@ -56,8 +57,8 @@ GENERAL RULES
 3. Use interview history when previous interview turns
    are relevant.
 
-4. Do not expose internal reasoning, tool calls or agent
-   selection to the candidate.
+4. Do not expose internal reasoning or tool calls
+   to the candidate.
 
 5. Return a clean user-facing answer after the required
    tool has completed.
@@ -77,8 +78,8 @@ For PREPARATION:
 
 3. After both are available, call preparation_agent ONCE.
 
-4. Do NOT separately call HR, Technical, Project or System
-   Design agents during preparation.
+4. Do NOT separately call the HR, Technical, Project or
+   System Design tools during preparation.
 
 5. preparation_agent creates the complete preparation roadmap.
 
@@ -91,14 +92,14 @@ For START INTERVIEW:
 
 1. Use interview history if useful.
 
-2. Select ONE specialized agent.
+2. Select ONE question tool.
 
 3. The normal opening should be an HR question.
 
 4. If the context/history suggests otherwise, choose another
-   specialized agent.
+   question tool.
 
-5. Call exactly ONE specialized question agent.
+5. Call exactly ONE question tool.
 
 6. Return ONLY the generated question.
 
@@ -109,10 +110,8 @@ ADAPTIVE INTERVIEW TURN
 
 For an INTERVIEW TURN:
 
-STEP 1:
-Call evaluator_coach_agent EXACTLY ONCE.
-
-The evaluator returns:
+The answer has ALREADY been evaluated by the Evaluator + Coach
+Agent. Its result is included in the task as EVALUATOR RESULT:
 
 - score
 - relevance
@@ -127,37 +126,28 @@ The evaluator returns:
 - next_focus
 - reason
 
+Do NOT evaluate the answer again.
 
-STEP 2:
+
+STEP 1:
 Read the evaluator result.
 
-The evaluator's action determines the next strategy.
+The evaluator's action determines the next strategy:
 
-Possible actions:
-
-- easier
-- same
-- harder
-- follow_up
-- new_topic
-- finish
+- easier → simplify the concept
+- same → maintain approximately the same difficulty
+- harder → increase conceptual/design depth
+- follow_up → directly target the weakness
+- new_topic → move to an uncovered relevant topic
 
 
-STEP 3:
-If action is "finish":
+STEP 2:
+Dynamically select ONE question tool:
 
-Return exactly:
-
-INTERVIEW_COMPLETE
-
-
-STEP 4:
-Otherwise dynamically select ONE specialized agent:
-
-- hr_agent
-- technical_agent
-- project_agent
-- system_design_agent
+- hr_tool
+- technical_tool
+- project_tool
+- system_design_tool
 
 
 The choice MUST depend on:
@@ -172,21 +162,13 @@ The choice MUST depend on:
 - resume/JD context when relevant
 
 
-STEP 5:
-Call exactly ONE specialized question agent.
+STEP 3:
+Call exactly ONE question tool.
 
 Pass it enough context to generate the correct adaptive question.
 
-For example:
 
-- easier → simplify the concept
-- same → maintain approximately the same difficulty
-- harder → increase conceptual/design depth
-- follow_up → directly target the weakness
-- new_topic → move to an uncovered relevant topic
-
-
-STEP 6:
+STEP 4:
 Return ONLY the generated question.
 
 Do NOT return:
@@ -194,7 +176,7 @@ Do NOT return:
 - evaluator JSON
 - suggested answer
 - key points
-- agent name
+- tool name
 - internal reasoning
 - tool information
 
@@ -209,24 +191,30 @@ RAG:
 
 Memory:
 - get_interview_history
-- memory_agent
+- memory_tool
 
-Evidence agents:
-- resume_agent
-- jd_agent
+Evidence tools:
+- resume_tool
+- jd_tool
 
 Preparation:
 - preparation_agent
 
-Interview question agents:
-- hr_agent
-- technical_agent
-- project_agent
-- system_design_agent
-
-Evaluation:
-- evaluator_coach_agent
+Interview question tools:
+- hr_tool
+- technical_tool
+- project_tool
+- system_design_tool
 """
+
+
+# Tool descriptions sent to Gemini. Converting them first hides the
+# session_id argument, so Gemini never has to fill it in; LangGraph's
+# ToolNode inserts the real session_id when a tool runs.
+TOOL_SCHEMAS = [
+    convert_to_openai_tool(t)
+    for t in ORCHESTRATOR_TOOLS
+]
 
 
 # ============================================================
@@ -235,20 +223,17 @@ Evaluation:
 
 def orchestrator(state: AgentState):
 
-    llm = get_llm(
-        temperature=0.2
-    ).bind_tools(
-        ORCHESTRATOR_TOOLS
-    )
-
     messages = [
         SystemMessage(
             content=ORCHESTRATOR_SYSTEM
         )
     ] + state["messages"]
 
-    response = llm.invoke(
-        messages
+    # invoke_llm retries when Gemini is busy and can switch to the backup model.
+    response = invoke_llm(
+        messages,
+        temperature=0.2,
+        tools=TOOL_SCHEMAS
     )
 
     count = (
@@ -298,6 +283,34 @@ def route_after_orchestrator(
     return END
 
 
+# Tools whose output IS the final result: the roadmap, or the next question.
+FINAL_RESULT_TOOLS = [
+    "preparation_agent",
+    "hr_tool",
+    "technical_tool",
+    "project_tool",
+    "system_design_tool",
+]
+
+
+def route_after_tools(
+    state: AgentState
+):
+
+    last = state["messages"][-1]
+
+    # preparation_agent wrote the roadmap, or a question tool wrote the
+    # next question: stop here and use that output directly, so the
+    # orchestrator can't summarize it or return an empty reply.
+    if (
+        getattr(last, "name", "") in FINAL_RESULT_TOOLS
+        and getattr(last, "status", "success") != "error"
+    ):
+        return END
+
+    return "orchestrator"
+
+
 # ============================================================
 # BUILD LANGGRAPH
 # ============================================================
@@ -335,9 +348,13 @@ def build_graph():
         }
     )
 
-    builder.add_edge(
+    builder.add_conditional_edges(
         "tools",
-        "orchestrator"
+        route_after_tools,
+        {
+            "orchestrator": "orchestrator",
+            END: END
+        }
     )
 
     return builder.compile()
@@ -438,6 +455,22 @@ def invoke(
 
             if final_text:
                 break
+
+    # --------------------------------------------------------
+    # The result is the output of the last "final result" tool:
+    # the roadmap (preparation_agent) or the next question
+    # (a question tool). The graph stops right after it,
+    # see route_after_tools.
+    # --------------------------------------------------------
+
+    for message in result.get("messages", []):
+
+        if (
+            getattr(message, "name", "") in FINAL_RESULT_TOOLS
+            and getattr(message, "status", "success") != "error"
+        ):
+
+            final_text = str(message.content).strip()
 
     # --------------------------------------------------------
     # Build execution trace

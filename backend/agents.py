@@ -1,7 +1,9 @@
 import json
+from typing import Annotated
 
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
+from langgraph.prebuilt import InjectedState
 
 from backend.llm import invoke_llm
 from backend.rag import RAG
@@ -79,19 +81,24 @@ def _safe_json(value):
 # RAG TOOLS
 # ============================================================
 
+# session_id is filled in automatically from the graph state (InjectedState).
+# The LLM never sees or types it, so it can't get it wrong.
+SessionId = Annotated[str, InjectedState("session_id")]
+
+
 @tool
-def search_resume(query: str) -> str:
+def search_resume(query: str, session_id: SessionId) -> str:
     """Retrieve factual evidence from the candidate resume."""
     return _safe_json(
-        RAG.search("resume", query)
+        RAG.search(session_id, "resume", query)
     )
 
 
 @tool
-def search_job_description(query: str) -> str:
+def search_job_description(query: str, session_id: SessionId) -> str:
     """Retrieve requirements and responsibilities from the job description."""
     return _safe_json(
-        RAG.search("jd", query)
+        RAG.search(session_id, "jd", query)
     )
 
 
@@ -104,20 +111,21 @@ def get_interview_history(session_id: str) -> str:
 
 
 # ============================================================
-# RESUME AGENT
+# RESUME TOOL
 # ============================================================
 
 @tool
-def resume_agent(query: str) -> str:
-    """Resume Agent: analyze factual candidate evidence."""
+def resume_tool(query: str, session_id: SessionId) -> str:
+    """Resume tool: summarize factual candidate evidence for a topic."""
 
     evidence = RAG.search(
+        session_id,
         "resume",
         query
     )
 
     prompt = f"""
-You are the Resume Agent.
+You are a resume analyst.
 
 Analyze the candidate resume evidence for the requested topic.
 
@@ -142,20 +150,21 @@ RETRIEVED RESUME:
 
 
 # ============================================================
-# JOB DESCRIPTION AGENT
+# JOB DESCRIPTION TOOL
 # ============================================================
 
 @tool
-def jd_agent(query: str) -> str:
-    """JD Agent: analyze job requirements."""
+def jd_tool(query: str, session_id: SessionId) -> str:
+    """JD tool: summarize job requirements for a topic."""
 
     evidence = RAG.search(
+        session_id,
         "jd",
         query
     )
 
     prompt = f"""
-You are the Job Description Agent.
+You are a job-description analyst.
 
 Analyze the job description evidence for the requested topic.
 
@@ -180,17 +189,17 @@ RETRIEVED JOB DESCRIPTION:
 
 
 # ============================================================
-# MEMORY AGENT
+# MEMORY TOOL
 # ============================================================
 
 @tool
-def memory_agent(session_id: str, query: str) -> str:
-    """Memory Agent: analyze what has already happened."""
+def memory_tool(session_id: str, query: str) -> str:
+    """Memory tool: summarize what has already happened in the interview."""
 
     history = get_history(session_id)
 
     prompt = f"""
-You are the Memory Agent for an adaptive interview.
+You summarize the history of an adaptive interview.
 
 Use ONLY the supplied interview history.
 
@@ -274,15 +283,29 @@ RULES:
 
 
 # ============================================================
-# SPECIALIZED QUESTION AGENTS
+# QUESTION TOOLS
+# (tools, not agents: each one only writes a question when the
+#  Orchestrator Agent calls it; it makes no decisions)
 # ============================================================
 
 def _specialist(
     label: str,
     focus: str,
     question_task: str,
-    context: str = ""
+    context: str = "",
+    session_id: str = ""
 ) -> str:
+
+    # Get the most relevant parts of THIS candidate's resume and the job
+    # description for this question (hybrid RAG search), so the question
+    # can name real projects, companies and skills.
+    search_text = question_task + " " + str(context)[:300]
+
+    resume_hits = RAG.search(session_id, "resume", search_text, k=3)
+    jd_hits = RAG.search(session_id, "jd", search_text, k=2)
+
+    resume_evidence = "\n".join("- " + hit["text"] for hit in resume_hits) or "(no resume evidence found)"
+    jd_evidence = "\n".join("- " + hit["text"] for hit in jd_hits) or "(no job description evidence found)"
 
     prompt = f"""
 You are the {label}.
@@ -298,14 +321,24 @@ TASK:
 ADDITIONAL CONTEXT:
 {context}
 
+CANDIDATE RESUME EVIDENCE (real facts from this candidate's resume):
+{resume_evidence}
+
+JOB DESCRIPTION EVIDENCE:
+{jd_evidence}
+
 RULES:
 - Generate exactly ONE question.
 - Return ONLY the question text.
 - Do not return an answer.
 - Do not return key points.
 - Do not explain your reasoning.
-- Do not mention that you are an AI or an agent.
+- Do not mention that you are an AI.
 - Do not invent candidate facts.
+- Mention a specific project, company, technology or achievement
+  from the RESUME EVIDENCE by name. Do not just ask the candidate
+  to "pick a project from your resume".
+- Use only facts that appear in the RESUME EVIDENCE.
 - Respect the requested difficulty.
 - If this is a follow-up, directly target the weakness or gap.
 """
@@ -319,67 +352,75 @@ RULES:
 
 
 @tool
-def hr_agent(
+def hr_tool(
     question: str,
+    session_id: SessionId,
     context: str = ""
 ) -> str:
-    """HR Agent: generate one adaptive behavioral question."""
+    """HR tool: generate one adaptive behavioral question."""
 
     return _specialist(
-        "HR Agent",
+        "HR interviewer",
         """behavioral questions, motivation, communication,
         teamwork, ownership and career goals""",
         question,
-        context
+        context,
+        session_id
     )
 
 
 @tool
-def technical_agent(
+def technical_tool(
     question: str,
+    session_id: SessionId,
     context: str = ""
 ) -> str:
-    """Technical Agent: generate one adaptive technical question."""
+    """Technical tool: generate one adaptive technical question."""
 
     return _specialist(
-        "Technical Agent",
+        "Technical interviewer",
         """technical depth, programming, databases, data engineering,
         distributed systems and JD-required engineering concepts""",
         question,
-        context
+        context,
+        session_id
     )
 
 
 @tool
-def project_agent(
+def project_tool(
     question: str,
+    session_id: SessionId,
     context: str = ""
 ) -> str:
-    """Project Agent: generate one adaptive project question."""
+    """Project tool: generate one adaptive project question."""
 
     return _specialist(
-        "Project Agent",
+        "Project interviewer",
         """project architecture, implementation, design decisions,
         trade-offs, debugging, technologies and measurable results""",
         question,
-        context
+        context,
+        session_id
     )
 
 
 @tool
-def system_design_agent(
+def system_design_tool(
     question: str,
+    session_id: SessionId,
     context: str = ""
 ) -> str:
-    """System Design Agent: generate one adaptive architecture question."""
+    """System design tool: generate one adaptive architecture question."""
 
     return _specialist(
-        "System Design Agent",
+        "System Design interviewer",
         """system architecture, scalability, reliability,
         distributed systems, streaming, ETL pipelines,
         data storage and engineering trade-offs""",
         question,
-        context
+        context,
+        session_id
     )
 
 
@@ -514,16 +555,17 @@ ORCHESTRATOR_TOOLS = [
     search_job_description,
     get_interview_history,
 
-    resume_agent,
-    jd_agent,
-    memory_agent,
+    resume_tool,
+    jd_tool,
+    memory_tool,
 
     preparation_agent,
 
-    hr_agent,
-    technical_agent,
-    project_agent,
-    system_design_agent,
+    hr_tool,
+    technical_tool,
+    project_tool,
+    system_design_tool,
 
-    evaluator_coach_agent,
+    # evaluator_coach_agent is NOT here: main.py calls it directly
+    # for every answer, so it can never be skipped or run twice.
 ]

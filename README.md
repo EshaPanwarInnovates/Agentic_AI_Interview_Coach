@@ -1,6 +1,6 @@
 # 🤖 Agentic AI Interview Coach
 
-An AI-powered mock interview platform that uses **LLMs, LangGraph, RAG, and specialized agents** to create a personalized and adaptive interview experience based on a candidate's **resume and job description**.
+An AI-powered mock interview platform that uses **LLMs, LangGraph, hybrid RAG, an orchestrator agent and question tools** to create a personalized and adaptive interview experience based on a candidate's **resume and job description**.
 
 The system first analyzes the candidate's resume and the target job description, generates a personalized preparation roadmap, and then conducts an adaptive mock interview where the next question is selected based on the candidate's previous answers and interview history.
 
@@ -10,14 +10,17 @@ The system first analyzes the candidate's resume and the target job description,
 
 * 📄 Upload a candidate **Resume (PDF)**
 * 💼 Upload a **Job Description (PDF)**
-* 🔎 Retrieve relevant information from the resume and job description using **RAG**
+* 🔎 Retrieve relevant information from the resume and job description using **hybrid RAG** (FAISS + BM25)
+* 🔐 Separate search index for every interview session (users' documents never mix)
 * 🧠 Generate a personalized interview preparation roadmap
 * 🤖 Multi-agent architecture powered by **LangGraph**
-* 🎯 Specialized agents for different interview categories
+* 🎯 Question tools for different interview categories (HR, technical, project, system design)
 * 🎤 Conduct an adaptive mock interview
 * 🔄 Dynamically select the next question based on the candidate's answer
 * 💾 Store interview history using **SQLite**
 * 🧠 Use previous interview turns to maintain context
+* 📊 Final feedback report: overall score, strongest areas, recurring weaknesses and an improvement plan
+* 📊 Evaluation script that measures retrieval accuracy and interview quality
 
 ---
 
@@ -47,12 +50,12 @@ The system first analyzes the candidate's resume and the target job description,
              ▼                 ▼                 ▼
       ┌────────────┐    ┌────────────┐    ┌────────────┐
       │ Resume / JD│    │ Preparation│    │  Memory    │
-      │ Retrieval  │    │   Agent    │    │   Agent    │
+      │ Retrieval  │    │   Agent    │    │   Tool     │
       └─────┬──────┘    └────────────┘    └─────┬──────┘
             │                                    │
             ▼                                    ▼
       ┌────────────────────────────────────────────────┐
-      │              Specialized Agents               │
+      │                Question Tools                 │
       │                                                │
       │ HR │ Technical │ Project │ System Design      │
       └──────────────────────┬─────────────────────────┘
@@ -95,20 +98,18 @@ The application extracts text from both PDFs using **PyMuPDF**.
 
 The extracted text is:
 
-1. Cleaned
-2. Split into overlapping chunks
-3. Converted into vector embeddings
+1. Split into overlapping chunks of ~400 characters. The splitter cuts at paragraphs first, then lines, then sentences, so a resume bullet point usually stays in one chunk.
+2. Cleaned
+3. Indexed in **two ways**:
+   * **FAISS** with `all-MiniLM-L6-v2` embeddings: search by **meaning**
+   * **BM25**: search by **exact words** (good for skill names like "dbt" or "Kafka", which small embedding models can blur)
 
-The project uses:
-
-* `sentence-transformers`
-* `all-MiniLM-L6-v2`
-* FAISS
-
-The embeddings are stored in separate FAISS indexes for:
+Each interview session gets its **own** indexes for:
 
 * Resume
 * Job Description
+
+so two users never see each other's documents.
 
 ---
 
@@ -124,7 +125,11 @@ Query:
 
         ↓
 
-Resume FAISS Index
+FAISS (meaning)  +  BM25 (exact words)
+
+        ↓
+
+Merge the two rankings (Reciprocal Rank Fusion)
 
         ↓
 
@@ -141,7 +146,10 @@ This allows the system to ground candidate-specific responses in information act
 
 ## 🤖 Agent Architecture
 
-The project uses a **LangGraph-based orchestrator** to coordinate multiple specialized agents.
+The project uses a **LangGraph-based Orchestrator Agent** that calls tools.
+
+* **Agents** make decisions with the LLM: the Orchestrator, the Preparation Agent and the Evaluator + Coach Agent.
+* **Tools** do one fixed job when the orchestrator calls them: search, resume/JD/memory summaries, and the four question tools.
 
 ### Orchestrator Agent
 
@@ -150,7 +158,7 @@ The Orchestrator is the decision-making component.
 It determines:
 
 * Which tool should be called
-* Which specialized agent should handle the task
+* Which question tool should ask the next question
 * When retrieval is required
 * When the interview should continue
 * When the interview should finish
@@ -159,7 +167,7 @@ The orchestrator uses LangGraph's tool-calling workflow.
 
 ---
 
-### Resume Agent
+### Resume Tool (`resume_tool`)
 
 Responsible for extracting factual candidate information from the resume.
 
@@ -173,7 +181,7 @@ It is instructed not to invent:
 
 ---
 
-### Job Description Agent
+### Job Description Tool (`jd_tool`)
 
 Analyzes the job description and extracts:
 
@@ -204,7 +212,7 @@ The preparation stage uses a consolidated generation approach instead of making 
 
 ---
 
-### HR Agent
+### HR Tool (`hr_tool`)
 
 Generates behavioral and communication-oriented interview questions.
 
@@ -218,7 +226,7 @@ Example areas:
 
 ---
 
-### Technical Agent
+### Technical Tool (`technical_tool`)
 
 Generates technical questions based on the candidate context and job requirements.
 
@@ -233,7 +241,7 @@ It focuses on areas such as:
 
 ---
 
-### Project Agent
+### Project Tool (`project_tool`)
 
 Generates project-oriented questions covering:
 
@@ -245,7 +253,7 @@ Generates project-oriented questions covering:
 
 ---
 
-### System Design Agent
+### System Design Tool (`system_design_tool`)
 
 Generates system-design and architecture questions involving areas such as:
 
@@ -294,7 +302,7 @@ Start Interview
 Orchestrator
        │
        ▼
-Select Specialized Agent
+Select Question Tool
        │
        ▼
 Generate Interview Question
@@ -312,7 +320,7 @@ Follow-up          New Topic
        │               │
        └───────┬───────┘
                ▼
-      Specialized Agent
+      Question Tool
                │
                ▼
         Next Question
@@ -338,7 +346,7 @@ The database stores:
 
 This allows the application to retrieve previous turns from the same interview session.
 
-The Memory Agent can use this history to identify:
+The Memory Tool (`memory_tool`) can use this history to identify:
 
 * Previously covered topics
 * Questions already asked
@@ -360,9 +368,15 @@ Instead of separately generating HR, technical, project, and system-design prepa
 
 Evaluation and coaching are combined into a single **Evaluator + Coach Agent**.
 
-### Specialized Agents
+The evaluator is called directly by the code for **every** answer (it is not a tool the orchestrator may skip). The orchestrator receives its result and only picks the next question tool. This guarantees every answer is scored and reduced LLM calls per answer from 5 to 4.
 
-Each selected specialized agent performs one focused LLM generation.
+### Question Tools
+
+Each selected question tool performs one focused LLM generation.
+
+### Short Task Prompts
+
+The step-by-step rules live once in the orchestrator's system prompt (`graph.py`). The task sent from `main.py` for each request only contains that request's data, which cut prompt size per answer by about 23%.
 
 ### Retry Handling
 
@@ -373,6 +387,32 @@ If the Gemini API returns a quota-related error, the application raises a clear 
 ### LangGraph Tool-Round Limit
 
 The orchestrator has a maximum tool-round limit to prevent unnecessary tool-calling loops.
+
+---
+
+# 📊 Evaluation
+
+`eval/run_eval.py` measures how well the system works, using the sample resume and job description in `samples/`.
+
+```bash
+python -m eval.run_eval --retrieval-only          # search quality, no API key needed
+python -m eval.run_eval --sessions 3 --turns 8    # full evaluation with Gemini (~24 answers)
+```
+
+**Part A: Retrieval.** 28 labelled search queries (most worded differently from the document) compare dense (FAISS), sparse (BM25) and hybrid search using **hit@1**, **hit@3** and **MRR**.
+
+**Part B: Interview.** A simulated candidate alternates strong answers (written by Gemini from the resume) and weak answers ("I don't know"). The script reports:
+
+| Metric | What it shows |
+|---|---|
+| Score separation | Strong answers score higher than weak ones |
+| Adaptation accuracy | Weak answer → easier/follow-up, strong answer → harder/same/new topic |
+| Grounded questions % | Questions mention real skills from the resume or job description |
+| Duplicate questions % | Questions too similar to an earlier one |
+| Evaluator JSON OK % | Evaluator replies that were valid JSON |
+| LLM calls, tokens, latency (p50/p95) per answer | Cost and speed |
+
+If Gemini returns a temporary `503 high demand` error, the script waits and retries. Results are saved to `eval/results.json`.
 
 ---
 
@@ -388,6 +428,7 @@ The orchestrator has a maximum tool-round limit to prevent unnecessary tool-call
 | **Google Gemini**         | LLM reasoning and generation |
 | **Sentence Transformers** | Text embeddings              |
 | **FAISS**                 | Vector similarity search     |
+| **rank-bm25**             | Keyword search (hybrid RAG)  |
 | **PyMuPDF**               | PDF text extraction          |
 | **SQLite**                | Interview history storage    |
 | **Pydantic**              | Request validation           |
@@ -412,6 +453,13 @@ Agentic_Ai_Interview_Coach/
 │
 ├── frontend/
 │   └── app.py
+│
+├── eval/
+│   └── run_eval.py        # retrieval + interview evaluation
+│
+├── samples/
+│   ├── sample_resume.pdf  # test resume used by the evaluation
+│   └── sample_jd.pdf      # test job description
 │
 ├── .env.example
 ├── requirements.txt
@@ -447,7 +495,7 @@ The endpoint:
 
 1. Extracts PDF text
 2. Creates embeddings
-3. Builds FAISS indexes
+3. Builds this session's FAISS + BM25 indexes
 4. Retrieves relevant resume/JD evidence
 5. Generates the preparation roadmap
 6. Creates an interview session
@@ -490,6 +538,23 @@ GET /interview/{session_id}/history
 ```
 
 Returns stored interview turns for the session.
+
+---
+
+### Final Feedback Report
+
+```http
+GET /interview/{session_id}/report
+```
+
+Analyses the whole interview (all questions, answers and evaluations) and returns:
+
+* Overall score (0-10)
+* Strongest areas
+* Recurring weaknesses
+* A prioritised improvement plan
+
+The frontend calls it automatically when the interview ends, or when the user clicks **End interview & get feedback**.
 
 ---
 

@@ -1,6 +1,6 @@
 import json
 
-from .llm import get_llm
+from .llm import invoke_llm
 from .memory import get_history
 
 
@@ -110,8 +110,7 @@ Rules:
 """
 
     try:
-        llm = get_llm()
-        response = llm.invoke(prompt)
+        response = invoke_llm(prompt)
         content = response.content
 
         if isinstance(content, list):
@@ -124,9 +123,12 @@ Rules:
 
         content = str(content).strip()
 
-        if content.startswith("```"):
-            content = content.replace("```json", "", 1)
-            content = content.replace("```", "").strip()
+        # Keep only the {...} part. This also removes ```json marks
+        # and any extra sentence Gemini adds before or after the JSON.
+        start = content.find("{")
+        end = content.rfind("}")
+        if start != -1 and end > start:
+            content = content[start:end + 1]
 
         report = json.loads(content)
 
